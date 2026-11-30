@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Velopack;
 
 namespace CoalcavaDropzone
 {
@@ -23,6 +24,9 @@ namespace CoalcavaDropzone
         [STAThread]
         static void Main()
         {
+            // 0. Velopack MUST be the very first line in Main() to handle install/update/uninstall hooks
+            VelopackApp.Build().Run();
+
             // 1. Force the OS to disable bitmap stretching before message loops start
             try
             {

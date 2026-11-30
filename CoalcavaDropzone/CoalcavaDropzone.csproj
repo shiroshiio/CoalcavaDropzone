@@ -175,6 +175,9 @@
     <PackageReference Include="System.Text.Json">
       <Version>10.0.11</Version>
     </PackageReference>
+    <PackageReference Include="Velopack">
+      <Version>1.2.161</Version>
+    </PackageReference>
   </ItemGroup>
   <ItemGroup>
     <Content Include="images.ico" />

@@ -477,7 +477,7 @@
             this.label19.Name = "label19";
             this.label19.Size = new System.Drawing.Size(40, 11);
             this.label19.TabIndex = 6;
-            this.label19.Text = "ver. 1.3.0";
+            this.label19.Text = "ver. 1.3.1";
             // 
             // dgvReembolsoFiles
             // 

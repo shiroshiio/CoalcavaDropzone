@@ -19,6 +19,8 @@ using PdfSharp.Pdf.IO;
 using Microsoft.Graph;
 using Microsoft.Graph.Models;
 using Azure.Core;
+using Velopack;
+using Velopack.Sources;
 
 namespace CoalcavaDropzone
 {
@@ -166,6 +168,38 @@ namespace CoalcavaDropzone
             SetupSettingsTab();
 
             await CheckSilentSignInAsync();
+            await CheckForUpdatesAsync();
+        }
+
+        private async Task CheckForUpdatesAsync()
+        {
+            try
+            {
+                var source = new GithubSource("https://github.com/shiroshiio/CoalcavaDropzone", null, false);
+                var mgr = new UpdateManager(source);
+
+                if (!mgr.IsInstalled) return;
+
+                var newVersion = await mgr.CheckForUpdatesAsync();
+                if (newVersion == null) return;
+
+                await mgr.DownloadUpdatesAsync(newVersion);
+
+                var prompt = MessageBox.Show(
+                    $"Hay una nueva versión disponible ({newVersion.TargetFullRelease.Version}). ¿Desea reiniciar y actualizar ahora?",
+                    "Actualización Disponible",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
+
+                if (prompt == DialogResult.Yes)
+                {
+                    mgr.ApplyUpdatesAndRestart(newVersion);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error buscando actualizaciones: {ex.Message}");
+            }
         }
 
         private async Task CheckSilentSignInAsync()
@@ -213,11 +247,9 @@ namespace CoalcavaDropzone
 
         private async Task<ListItem> FindListItemByCaseIdAsync(GraphServiceClient graphClient, string listId, string targetCaseId)
         {
-            // Limpiar espacios normales, espacios de no separación (\u00A0) y caracteres invisibles
             string cleanId = Regex.Replace(targetCaseId ?? string.Empty, @"[\s\u00A0\u200B-\u200D\uFEFF]", "");
             string escapedId = cleanId.Replace("'", "''");
 
-            // 1. Búsqueda directa en el servidor mediante filtro OData (evita el límite de paginación de 200 ítems)
             var filteredItems = await graphClient.Sites[sharePointSiteId].Lists[listId].Items.GetAsync(config =>
             {
                 config.QueryParameters.Expand = new[] { "fields" };
@@ -228,7 +260,6 @@ namespace CoalcavaDropzone
             var match = filteredItems?.Value?.FirstOrDefault();
             if (match != null) return match;
 
-            // 2. Respaldo para Autorizaciones antiguas que usen No_x002e_Caso
             var fallbackItems = await graphClient.Sites[sharePointSiteId].Lists[listId].Items.GetAsync(config =>
             {
                 config.QueryParameters.Expand = new[] { "fields" };
@@ -244,11 +275,16 @@ namespace CoalcavaDropzone
             try
             {
                 var todoLists = await graphClient.Me.Todo.Lists.GetAsync();
-                var defaultList = todoLists?.Value?.FirstOrDefault();
+                var defaultList = todoLists?.Value?.FirstOrDefault(l => l.WellknownListName == WellknownListName.DefaultList)
+                                  ?? todoLists?.Value?.FirstOrDefault();
 
-                if (defaultList == null) return;
+                if (defaultList == null)
+                    throw new Exception("No se encontró una lista predeterminada en Microsoft To Do.");
 
-                var reminderTimeZone = TimeZoneInfo.Local.StandardName;
+                // TimeZoneInfo.Local.Id devuelve el identificador estándar en inglés (ej. "SA Western Standard Time" / "Atlantic Standard Time"),
+                // a diferencia de StandardName que puede venir traducido al español y causar "Invalid Request".
+                string reminderTimeZone = !string.IsNullOrWhiteSpace(TimeZoneInfo.Local.Id) ? TimeZoneInfo.Local.Id : "UTC";
+                DateTime targetDt = reminderTimeZone == "UTC" ? reminderDateTime.ToUniversalTime() : reminderDateTime;
 
                 var newTask = new TodoTask
                 {
@@ -260,12 +296,12 @@ namespace CoalcavaDropzone
                     },
                     DueDateTime = new DateTimeTimeZone
                     {
-                        DateTime = reminderDateTime.ToString("yyyy-MM-ddTHH:mm:ss"),
+                        DateTime = targetDt.ToString("yyyy-MM-ddTHH:mm:ss"),
                         TimeZone = reminderTimeZone
                     },
                     ReminderDateTime = new DateTimeTimeZone
                     {
-                        DateTime = reminderDateTime.ToString("yyyy-MM-ddTHH:mm:ss"),
+                        DateTime = targetDt.ToString("yyyy-MM-ddTHH:mm:ss"),
                         TimeZone = reminderTimeZone
                     },
                     IsReminderOn = true
@@ -273,9 +309,24 @@ namespace CoalcavaDropzone
 
                 await graphClient.Me.Todo.Lists[defaultList.Id].Tasks.PostAsync(newTask);
             }
+            catch (Microsoft.Graph.Models.ODataErrors.ODataError odataEx)
+            {
+                string detail = odataEx.Error?.Message ?? odataEx.Message;
+                PlaySound(SystemSounds.Exclamation);
+                MessageBox.Show(
+                    $"El caso se subió a SharePoint, pero Microsoft To Do rechazó el recordatorio:\n{detail}",
+                    "Advertencia de Recordatorio",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error al crear recordatorio en Microsoft To Do: {ex.Message}");
+                PlaySound(SystemSounds.Exclamation);
+                MessageBox.Show(
+                    $"El caso se subió a SharePoint, pero no se pudo crear el recordatorio en Microsoft To Do:\n{ex.Message}",
+                    "Advertencia de Recordatorio",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
             }
         }
 
@@ -1315,6 +1366,16 @@ namespace CoalcavaDropzone
             }
 
             btnProcessReembolso.Enabled = false;
+            this.Enabled = false;
+
+            ProcessingDialog loadingPopup = new ProcessingDialog("Preparando expediente...");
+            loadingPopup.Show(this);
+            loadingPopup.Refresh();
+
+            string stagingPdfTempPath = null;
+            bool isSuccess = false;
+            string resultMessage = string.Empty;
+            string resultTitle = string.Empty;
 
             try
             {
@@ -1417,7 +1478,8 @@ namespace CoalcavaDropzone
                 }
 
                 // 2. Compilación del PDF en el área temporal
-                string stagingPdfTempPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.tmp");
+                loadingPopup.UpdateStatus("Compilando documentos PDF...");
+                stagingPdfTempPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.tmp");
                 using (PdfSharp.Pdf.PdfDocument outputDoc = new PdfSharp.Pdf.PdfDocument())
                 {
                     string[] imageExtensions = { ".png", ".jpg", ".jpeg", ".bmp" };
@@ -1448,6 +1510,7 @@ namespace CoalcavaDropzone
                 }
 
                 // 3. Carga directa a SharePoint mediante Microsoft Graph API
+                loadingPopup.UpdateStatus($"Subiendo expediente a {targetListName}...");
                 string targetCaseIdArg = isCompletivoMode ? GetCleanText(txtTargetCaseId) : null;
                 await UploadToSharePointAsync(
                     targetListName,
@@ -1459,35 +1522,53 @@ namespace CoalcavaDropzone
                     reminderDt,
                     policyNumber);
 
-                // 4. Eliminación de archivos temporales y de origen locales
+                // 4. Eliminación de archivos de origen locales
                 foreach (var item in reembolsoItems)
                 {
                     try { if (File.Exists(item.FullPath)) File.Delete(item.FullPath); } catch { }
                 }
-                try { if (File.Exists(stagingPdfTempPath)) File.Delete(stagingPdfTempPath); } catch { }
 
-                PlaySound(SystemSounds.Asterisk);
-                MessageBox.Show(
-                    $"Registro generado y subido a SharePoint exitosamente:\n\n" +
-                    $"ID de Caso: {caseId}\n" +
-                    $"Lista Destino: {targetListName}",
-                    "Operación Completada",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information
-                );
-
-                // Re-indexar automáticamente el caché local y la pestaña Registros
-                LoadClientFolders();
-                ClearReembolsosForm();
+                isSuccess = true;
+                resultTitle = "Operación Completada";
+                resultMessage = $"Registro generado y subido a SharePoint exitosamente:\n\n" +
+                                $"ID de Caso: {caseId}\n" +
+                                $"Lista Destino: {targetListName}";
             }
             catch (Exception ex)
             {
-                PlaySound(SystemSounds.Hand);
-                MessageBox.Show($"Ocurrió un error al procesar/subir el caso a SharePoint:\n{ex.Message}", "Error de Procesamiento", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                isSuccess = false;
+                resultTitle = "Error de Procesamiento";
+                resultMessage = $"Ocurrió un error al procesar/subir el caso a SharePoint:\n{ex.Message}";
             }
             finally
             {
+                if (!string.IsNullOrEmpty(stagingPdfTempPath))
+                {
+                    try { if (File.Exists(stagingPdfTempPath)) File.Delete(stagingPdfTempPath); } catch { }
+                }
+
+                if (loadingPopup != null && !loadingPopup.IsDisposed)
+                {
+                    loadingPopup.Close();
+                    loadingPopup.Dispose();
+                }
+
+                this.Enabled = true;
                 btnProcessReembolso.Enabled = true;
+                this.Activate();
+            }
+
+            if (isSuccess)
+            {
+                PlaySound(SystemSounds.Asterisk);
+                MessageBox.Show(resultMessage, resultTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                LoadClientFolders();
+                ClearReembolsosForm();
+            }
+            else
+            {
+                PlaySound(SystemSounds.Hand);
+                MessageBox.Show(resultMessage, resultTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -1724,7 +1805,6 @@ namespace CoalcavaDropzone
             isSuppressingCascadeEvents = true;
             try
             {
-                // 1. Llenar Titular / Cliente
                 if (txtReembolsoClientSearch != null)
                 {
                     txtReembolsoClientSearch.Text = client;
@@ -1733,7 +1813,6 @@ namespace CoalcavaDropzone
                 if (lstReembolsoClientSuggestions != null)
                     lstReembolsoClientSuggestions.Visible = false;
 
-                // 2. Poblar y seleccionar Póliza
                 if (txtReembolsoPoliza != null)
                 {
                     txtReembolsoPoliza.Items.Clear();
@@ -1759,10 +1838,8 @@ namespace CoalcavaDropzone
                     }
                 }
 
-                // 3. Seleccionar Aseguradora
                 SetInsurerComboValue(insurer);
 
-                // 4. Poblar y seleccionar Afiliado
                 if (cmbAfiliado != null)
                 {
                     cmbAfiliado.Items.Clear();
@@ -1785,7 +1862,6 @@ namespace CoalcavaDropzone
                     }
                 }
 
-                // 5. Llenar No. Afiliado / Cédula
                 if (txtReembolsoCedula != null)
                 {
                     if (!string.IsNullOrWhiteSpace(idNumber))
@@ -1804,7 +1880,6 @@ namespace CoalcavaDropzone
                 isSuppressingCascadeEvents = false;
             }
 
-            // Cambiar automáticamente a la pestaña de Reembolsos / Autorizaciones
             TabControl mainTabControl = FindParentTabControl(dgvRegistros);
             if (mainTabControl != null && mainTabControl.TabPages.Count > 0)
             {
@@ -2427,6 +2502,62 @@ namespace CoalcavaDropzone
         {
             string token = await AuthService.GetAccessTokenAsync(requestContext.Scopes);
             return new AccessToken(token, DateTimeOffset.UtcNow.AddMinutes(45));
+        }
+    }
+
+    public class ProcessingDialog : Form
+    {
+        private readonly Label lblStatus;
+        private readonly ProgressBar progressBar;
+
+        public ProcessingDialog(string initialMessage)
+        {
+            this.FormBorderStyle = FormBorderStyle.FixedDialog;
+            this.StartPosition = FormStartPosition.CenterParent;
+            this.ControlBox = false;
+            this.MaximizeBox = false;
+            this.MinimizeBox = false;
+            this.ShowInTaskbar = false;
+            this.TopMost = true;
+            this.ClientSize = new Size(340, 95);
+            this.Text = "Procesando";
+            this.BackColor = Color.White;
+            this.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular, GraphicsUnit.Point);
+
+            lblStatus = new Label
+            {
+                Text = initialMessage,
+                AutoSize = false,
+                Location = new Point(20, 18),
+                Size = new Size(300, 24),
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Color.FromArgb(45, 45, 48)
+            };
+
+            progressBar = new ProgressBar
+            {
+                Style = ProgressBarStyle.Marquee,
+                MarqueeAnimationSpeed = 28,
+                Location = new Point(20, 50),
+                Size = new Size(300, 22)
+            };
+
+            this.Controls.Add(lblStatus);
+            this.Controls.Add(progressBar);
+        }
+
+        public void UpdateStatus(string message)
+        {
+            if (this.IsDisposed) return;
+
+            if (this.InvokeRequired)
+            {
+                this.Invoke(new Action(() => UpdateStatus(message)));
+                return;
+            }
+
+            lblStatus.Text = message;
+            lblStatus.Refresh();
         }
     }
 }
